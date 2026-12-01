@@ -11,7 +11,7 @@ type OrderLine = { productId: string; name: string; brand: string; quantity: num
 type CheckoutPayload = { requestId: string; items: CheckoutItem[]; address: DeliveryAddress };
 type JsonRecord = Record<string, unknown>;
 
-const projectId = process.env.FIREBASE_PROJECT_ID;
+const projectId = process.env.FIREBASE_PROJECT_ID?.trim().toLowerCase();
 const serviceAccountValue = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
 const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
 const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
@@ -22,8 +22,22 @@ if (!projectId || !serviceAccountValue || !razorpayKeyId || !razorpayKeySecret |
 }
 if (!razorpayKeyId.startsWith('rzp_test_')) throw new Error('Checkout must use Razorpay Test Mode credentials.');
 
-const serviceAccount = JSON.parse(serviceAccountValue) as ServiceAccount;
-if (serviceAccount.projectId !== projectId) throw new Error('Firebase service account project does not match FIREBASE_PROJECT_ID.');
+const parsedServiceAccount: unknown = JSON.parse(serviceAccountValue);
+if (!isRecord(parsedServiceAccount)
+  || typeof parsedServiceAccount.project_id !== 'string'
+  || typeof parsedServiceAccount.client_email !== 'string'
+  || typeof parsedServiceAccount.private_key !== 'string') {
+  throw new Error('Firebase service-account JSON is missing required fields.');
+}
+const serviceAccountProjectId = parsedServiceAccount.project_id.trim().toLowerCase();
+if (!projectId || serviceAccountProjectId !== projectId) {
+  throw new Error('Firebase service account project does not match FIREBASE_PROJECT_ID.');
+}
+const serviceAccount: ServiceAccount = {
+  projectId: serviceAccountProjectId,
+  clientEmail: parsedServiceAccount.client_email.trim(),
+  privateKey: parsedServiceAccount.private_key.replace(/\\n/g, '\n'),
+};
 const firebaseApp = getApps().length ? getApp() : initializeApp({ credential: cert(serviceAccount), projectId });
 const auth = getAuth(firebaseApp);
 const db = getFirestore(firebaseApp);
