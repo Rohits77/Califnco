@@ -1,0 +1,75 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function admin() { return signedIn() && request.auth.token.admin == true; }
+    function own(uid) { return signedIn() && request.auth.uid == uid; }
+    function approvedDealer() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'dealer'
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.dealerStatus == 'approved';
+    }
+
+    match /users/{uid} {
+      allow create: if own(uid)
+        && request.resource.data.role in ['customer', 'dealer']
+        && (request.resource.data.role != 'dealer' || request.resource.data.dealerStatus == 'pending');
+      allow read: if own(uid) || admin();
+      allow update: if (admin()
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['dealerStatus']))
+        || (own(uid)
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.dealerStatus == resource.data.dealerStatus);
+      allow delete: if admin();
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+      allow write: if admin();
+    }
+    match /dealerPrices/{productId} {
+      allow read: if approvedDealer() || admin();
+      allow write: if admin();
+    }
+
+    match /dealerApplications/{uid} {
+      allow create: if own(uid) && request.resource.data.uid == uid && request.resource.data.status == 'pending';
+      allow read: if own(uid) || admin();
+      allow update: if admin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'reviewedAt', 'reviewedBy'])
+        && request.resource.data.status in ['approved', 'rejected']
+        && request.resource.data.reviewedBy == request.auth.uid;
+      allow delete: if false;
+    }
+
+    match /orders/{orderId} {
+      allow create: if false;
+      allow read: if (signedIn() && resource.data.userId == request.auth.uid) || admin();
+      allow update: if admin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.paymentStatus == resource.data.paymentStatus
+        && request.resource.data.status in ['pending', 'confirmed', 'processing', 'shipped', 'delivered', 'completed', 'cancelled']
+        && (request.resource.data.status in ['pending', 'cancelled'] || resource.data.paymentStatus == 'paid');
+      allow delete: if false;
+    }
+
+    match /serviceBookings/{bookingId} {
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid
+        && request.resource.data.status == 'requested';
+      allow read: if (signedIn() && resource.data.userId == request.auth.uid) || admin();
+      allow update: if admin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+        && request.resource.data.status in ['requested', 'scheduled', 'in-progress', 'completed', 'cancelled'];
+      allow delete: if false;
+    }
+    match /addresses/{addressId} {
+      allow read: if signedIn() && resource.data.userId == request.auth.uid;
+      allow create: if signedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if signedIn() && resource.data.userId == request.auth.uid
+        && request.resource.data.userId == request.auth.uid;
+      allow delete: if signedIn() && resource.data.userId == request.auth.uid;
+    }
+    match /{document=**} { allow read, write: if false; }
+  }
+}

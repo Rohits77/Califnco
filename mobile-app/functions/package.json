@@ -1,0 +1,20 @@
+{
+  "name": "califnco-functions",
+  "private": true,
+  "main": "lib/index.js",
+  "engines": { "node": "22" },
+  "scripts": {
+    "build": "tsc",
+    "seed:catalog": "node lib/seed-catalog.js",
+    "admin:claim": "node lib/set-admin-claim.js"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.6.0",
+    "firebase-functions": "^6.5.0",
+    "razorpay": "^2.9.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

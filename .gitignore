@@ -1,0 +1,32 @@
+﻿# Environment variables and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Firebase credentials
+*firebase-adminsdk*.json
+*service-account*.json
+*serviceAccount*.json
+.runtimeconfig.json
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+build/
+.expo/
+.vercel/
+coverage/
+
+# Local tooling
+.firebase/
+.DS_Store
+Thumbs.db
+npm-debug.log*

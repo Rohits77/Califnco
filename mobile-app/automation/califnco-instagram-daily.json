@@ -1,0 +1,65 @@
+{
+  "name": "Califnco Daily Product Promotion (Template)",
+  "nodes": [
+    {
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 9 * * *" }] } },
+      "id": "daily-trigger", "name": "Daily at 09:00 IST", "type": "n8n-nodes-base.scheduleTrigger", "typeVersion": 1.2, "position": [0, 0]
+    },
+    {
+      "parameters": { "operation": "read", "documentId": { "__rl": true, "value": "REPLACE_WITH_GOOGLE_SHEET_ID", "mode": "id" }, "sheetName": { "__rl": true, "value": "Products", "mode": "name" }, "options": {} },
+      "id": "read-products", "name": "Read product sheet", "type": "n8n-nodes-base.googleSheets", "typeVersion": 4.5, "position": [220, 0], "onError": "continueErrorOutput", "credentials": { "googleSheetsOAuth2Api": { "id": "REPLACE_AFTER_IMPORT", "name": "Google Sheets account" } }
+    },
+    {
+      "parameters": { "jsCode": "const rows = $input.all().map(x => x.json).filter(x => String(x.active).toLowerCase() === 'true' && x.name && x.productUrl); if (!rows.length) throw new Error('No active products in the Google Sheet'); const day = Math.floor(Date.now() / 86400000); const product = rows[day % rows.length]; return [{ json: { ...product, sheetRow: product.row_number ?? product.rowNumber ?? '' } }];" },
+      "id": "select-product", "name": "Select product", "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [440, 0], "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": { "method": "POST", "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent", "sendQuery": true, "queryParameters": { "parameters": [{ "name": "key", "value": "={{$env.GEMINI_API_KEY}}" }] }, "sendBody": true, "specifyBody": "json", "jsonBody": "={{ { contents: [{ parts: [{ text: 'Create a premium square Instagram product advertising image for CALIFNCO water care. Product: ' + $node['Select product'].json.brand + ' ' + $node['Select product'].json.name + '. Clean white and deep navy/blue visual identity, realistic purifier product, elegant Indian home setting, no added text or logos beyond the provided product name.' }] }], generationConfig: { responseModalities: ['IMAGE'] } }}", "options": {} },
+      "id": "generate-image", "name": "Generate campaign image", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [670, 0], "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": { "jsCode": "const image = $json.candidates?.[0]?.content?.parts?.find(part => part.inlineData)?.inlineData; if (!image) throw new Error('Image generation returned no image'); const p = $('Select product').first().json; return [{ json: { ...p, imageData: `data:${image.mimeType};base64,${image.data}` } }];" },
+      "id": "extract-image", "name": "Prepare image upload", "type": "n8n-nodes-base.code", "typeVersion": 2, "position": [900, 0], "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": { "method": "POST", "url": "=https://api.cloudinary.com/v1_1/{{$env.CLOUDINARY_CLOUD_NAME}}/image/upload", "sendBody": true, "contentType": "form-urlencoded", "bodyParameters": { "parameters": [{ "name": "file", "value": "={{$json.imageData}}" }, { "name": "upload_preset", "value": "={{$env.CLOUDINARY_UNSIGNED_PRESET}}" }, { "name": "folder", "value": "califnco/instagram" }] }, "options": {} },
+      "id": "upload-cloudinary", "name": "Host image on Cloudinary", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [1120, 0], "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": { "method": "POST", "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent", "sendQuery": true, "queryParameters": { "parameters": [{ "name": "key", "value": "={{$env.GEMINI_API_KEY}}" }] }, "sendBody": true, "specifyBody": "json", "jsonBody": "={{ { contents: [{ parts: [{ text: 'Write one short, accurate Instagram caption (max 80 words) for ' + $node['Select product'].json.brand + ' ' + $node['Select product'].json.name + ' at â‚¹' + $node['Select product'].json.price + '. Do not invent specifications or discounts. Add 5 relevant hashtags.' }] }] }}", "options": {} },
+      "id": "generate-caption", "name": "Generate caption", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [1340, 0], "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": { "method": "POST", "url": "=https://graph.facebook.com/v22.0/{{$env.META_IG_USER_ID}}/media", "sendBody": true, "contentType": "form-urlencoded", "bodyParameters": { "parameters": [{ "name": "image_url", "value": "={{$node['Host image on Cloudinary'].json.secure_url}}" }, { "name": "caption", "value": "={{$json.candidates[0].content.parts[0].text}}" }, { "name": "access_token", "value": "={{$env.META_INSTAGRAM_ACCESS_TOKEN}}" }] }, "options": {} },
+      "id": "create-container", "name": "Create Instagram media container", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [1570, 0], "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": { "method": "POST", "url": "=https://graph.facebook.com/v22.0/{{$env.META_IG_USER_ID}}/media_publish", "sendBody": true, "contentType": "form-urlencoded", "bodyParameters": { "parameters": [{ "name": "creation_id", "value": "={{$json.id}}" }, { "name": "access_token", "value": "={{$env.META_INSTAGRAM_ACCESS_TOKEN}}" }] }, "options": {} },
+      "id": "publish-media", "name": "Publish to Instagram", "type": "n8n-nodes-base.httpRequest", "typeVersion": 4.2, "position": [1790, 0], "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": { "operation": "appendOrUpdate", "documentId": { "__rl": true, "value": "REPLACE_WITH_GOOGLE_SHEET_ID", "mode": "id" }, "sheetName": { "__rl": true, "value": "Products", "mode": "name" }, "columns": { "mappingMode": "defineBelow", "value": { "productId": "={{$node['Select product'].json.productId}}", "status": "published", "publishedAt": "={{$now.toISO()}}", "instagramMediaId": "={{$json.id}}", "error": "" }, "matchingColumns": ["productId"], "schema": [] }, "options": {} },
+      "id": "record-publish", "name": "Record successful publish", "type": "n8n-nodes-base.googleSheets", "typeVersion": 4.5, "position": [2010, 0], "credentials": { "googleSheetsOAuth2Api": { "id": "REPLACE_AFTER_IMPORT", "name": "Google Sheets account" } }
+    },
+    {
+      "parameters": { "operation": "appendOrUpdate", "documentId": { "__rl": true, "value": "REPLACE_WITH_GOOGLE_SHEET_ID", "mode": "id" }, "sheetName": { "__rl": true, "value": "Products", "mode": "name" }, "columns": { "mappingMode": "defineBelow", "value": { "productId": "={{$if($(\"Select product\").isExecuted, $(\"Select product\").first().json.productId, 'daily-run')}}", "status": "failed", "publishedAt": "={{$now.toISO()}}", "instagramMediaId": "", "error": "={{$json.error?.message || $json.message || 'Workflow step failed'}}" }, "matchingColumns": ["productId"], "schema": [] }, "options": {} },
+      "id": "record-failure", "name": "Record failed run", "type": "n8n-nodes-base.googleSheets", "typeVersion": 4.5, "position": [2010, 240], "credentials": { "googleSheetsOAuth2Api": { "id": "REPLACE_AFTER_IMPORT", "name": "Google Sheets account" } }
+    }
+  ],
+  "connections": {
+    "Daily at 09:00 IST": { "main": [[{ "node": "Read product sheet", "type": "main", "index": 0 }]] },
+    "Read product sheet": { "main": [[{ "node": "Select product", "type": "main", "index": 0 }], [{ "node": "Record failed run", "type": "main", "index": 0 }]] },
+    "Select product": { "main": [[{ "node": "Generate campaign image", "type": "main", "index": 0 }], [{ "node": "Record failed run", "type": "main", "index": 0 }]] },
+    "Generate campaign image": { "main": [[{ "node": "Prepare image upload", "type": "main", "index": 0 }], [{ "node": "Record failed run", "type": "main", "index": 0 }]] },
+    "Prepare image upload": { "main": [[{ "node": "Host image on Cloudinary", "type": "main", "index": 0 }], [{ "node": "Record failed run", "type": "main", "index": 0 }]] },
+    "Host image on Cloudinary": { "main": [[{ "node": "Generate caption", "type": "main", "index": 0 }], [{ "node": "Record failed run", "type": "main", "index": 0 }]] },
+    "Generate caption": { "main": [[{ "node": "Create Instagram media container", "type": "main", "index": 0 }], [{ "node": "Record failed run", "type": "main", "index": 0 }]] },
+    "Create Instagram media container": { "main": [[{ "node": "Publish to Instagram", "type": "main", "index": 0 }], [{ "node": "Record failed run", "type": "main", "index": 0 }]] },
+    "Publish to Instagram": { "main": [[{ "node": "Record successful publish", "type": "main", "index": 0 }], [{ "node": "Record failed run", "type": "main", "index": 0 }]] }
+  },
+  "active": false,
+  "settings": { "executionOrder": "v1", "timezone": "Asia/Kolkata", "saveExecutionProgress": true, "saveManualExecutions": true },
+  "versionId": "califnco-round1-template-2026-12-01",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}
