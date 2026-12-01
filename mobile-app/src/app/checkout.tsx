@@ -74,17 +74,24 @@ export default function CheckoutScreen() {
         address: { name: name.trim(), phone: phone.trim(), line: line.trim(), city: city.trim(), postalCode: postalCode.trim() },
         } satisfies CheckoutRequest),
       });
-      const result = await response.json() as CheckoutApiResponse;
-      if (!response.ok) throw new Error(result.error || `Checkout service returned ${response.status}.`);
-      if (!result.orderId || !result.paymentUrl || !Number.isFinite(result.total) || !Array.isArray(result.items)) {
+      const result = await response.json().catch(() => null) as CheckoutApiResponse | null;
+      if (!response.ok) throw new Error(result?.error || `Checkout service returned ${response.status}.`);
+      if (!result || typeof result.orderId !== 'string' || !result.orderId
+        || typeof result.paymentUrl !== 'string' || !Number.isFinite(result.total) || !Array.isArray(result.items)) {
         throw new Error('Checkout service returned an invalid response. Please try again.');
       }
+      let paymentUrl: URL;
+      try { paymentUrl = new URL(result.paymentUrl); }
+      catch { throw new Error('Checkout service returned an invalid payment URL.'); }
+      if (paymentUrl.protocol !== 'https:') throw new Error('Checkout returned an invalid payment URL.');
       setOrderId(result.orderId);
       setServerTotal(result.total);
       setServerPrices(Object.fromEntries(result.items.map((item) => [item.productId, item.unitPrice])));
-      await Linking.openURL(result.paymentUrl);
+      await Linking.openURL(paymentUrl.toString());
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Secure checkout could not be started. Please try again.';
+      const message = error instanceof TypeError
+        ? 'Could not reach the checkout service. Check your connection and try again.'
+        : error instanceof Error ? error.message : 'Secure checkout could not be started. Please try again.';
       Alert.alert('Checkout unavailable', message.replace('Firebase: ', ''));
     } finally { setSubmitting(false); }
   };

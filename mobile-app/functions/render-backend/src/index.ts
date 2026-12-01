@@ -47,6 +47,31 @@ function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function safeRazorpayErrorDetails(error: unknown): JsonRecord {
+  const outer = isRecord(error) ? error : {};
+  const apiError = isRecord(outer.error) ? outer.error : {};
+  const status = outer.statusCode ?? outer.status ?? apiError.statusCode;
+  const secrets = [razorpayKeyId, razorpayKeySecret, razorpayWebhookSecret, serviceAccount.privateKey];
+  const safeText = (value: unknown): string | undefined => {
+    if (typeof value !== 'string') return undefined;
+    let text = value
+      .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/gi, '[REDACTED_PRIVATE_KEY]')
+      .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+      .replace(/\beyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[REDACTED_TOKEN]')
+      .replace(/rzp_(?:test|live)_[A-Za-z0-9]+/gi, '[REDACTED_RAZORPAY_KEY]')
+      .replace(/[\r\n\t]+/g, ' ');
+    for (const secret of secrets) {
+      if (secret) text = text.split(secret).join('[REDACTED]');
+    }
+    return text.slice(0, 300);
+  };
+  return {
+    httpStatus: typeof status === 'number' ? status : undefined,
+    errorCode: safeText(apiError.code ?? outer.code),
+    description: safeText(apiError.description ?? outer.description),
+  };
+}
+
 function sendJson(response: ServerResponse, status: number, data: JsonRecord) {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   response.end(JSON.stringify(data));
@@ -175,7 +200,8 @@ async function createCheckout(request: IncomingMessage, response: ServerResponse
         notify: { sms: false, email: false }, reminder_enable: false,
         notes: { orderId: orderRef.id, userId: uid },
       }) as { id: string; short_url: string };
-    } catch {
+    } catch (error: unknown) {
+      console.error('Razorpay payment-link creation failed', safeRazorpayErrorDetails(error));
       sendJson(response, 502, { error: 'Razorpay could not start secure checkout. Please try again.' }); return;
     }
 
