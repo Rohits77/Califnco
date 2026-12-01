@@ -1,9 +1,9 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import Razorpay from 'razorpay';
+import { processPaymentWebhookDelivery } from './payment-webhook.js';
 
 type CheckoutItem = { productId: string; quantity: number };
 type DeliveryAddress = { name: string; phone: string; line: string; city: string; postalCode: string };
@@ -195,7 +195,7 @@ async function createCheckout(request: IncomingMessage, response: ServerResponse
     let paymentLink: { id: string; short_url: string };
     try {
       paymentLink = await razorpay.paymentLink.create({
-        amount: total * 100, currency: 'INR', accept_partial: false, description: `Califnco order ${orderRef.id}`,
+        amount: total * 100, currency: 'INR', accept_partial: false, reference_id: orderRef.id, description: `Califnco order ${orderRef.id}`,
         customer: { name: payload.address.name, email, contact: payload.address.phone },
         notify: { sms: false, email: false }, reminder_enable: false,
         notes: { orderId: orderRef.id, userId: uid },
@@ -221,63 +221,61 @@ async function createCheckout(request: IncomingMessage, response: ServerResponse
 
 async function handleWebhook(request: IncomingMessage, response: ServerResponse) {
   const signature = request.headers['x-razorpay-signature'];
-  if (typeof signature !== 'string') { sendJson(response, 400, { error: 'Missing payment signature.' }); return; }
+  if (typeof signature !== 'string') {
+    console.warn('Razorpay webhook was not applied', { reason: 'missing_signature' });
+    sendJson(response, 400, { error: 'Missing payment signature.' }); return;
+  }
   let rawBody: Buffer;
   try { rawBody = await readBody(request); }
-  catch { sendJson(response, 413, { error: 'Webhook body is too large.' }); return; }
-  const expected = createHmac('sha256', razorpayWebhookSecret).update(rawBody).digest();
-  const supplied = Buffer.from(signature, 'hex');
-  if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
-    sendJson(response, 401, { error: 'Invalid payment signature.' }); return;
+  catch {
+    console.warn('Razorpay webhook was not applied', { reason: 'body_too_large' });
+    sendJson(response, 413, { error: 'Webhook body is too large.' }); return;
   }
-
-  let eventBody: unknown;
-  try { eventBody = JSON.parse(rawBody.toString('utf8')); }
-  catch { sendJson(response, 400, { error: 'Invalid webhook payload.' }); return; }
-  if (!isRecord(eventBody) || typeof eventBody.event !== 'string' || !isRecord(eventBody.payload)) {
-    sendJson(response, 400, { error: 'Invalid webhook payload.' }); return;
-  }
-  const eventPayload = eventBody.payload;
-  if (!isRecord(eventPayload.payment_link) || !isRecord(eventPayload.payment_link.entity)) {
-    sendJson(response, 400, { error: 'Invalid webhook payload.' }); return;
-  }
-  const link = eventPayload.payment_link.entity;
-  const notes = isRecord(link.notes) ? link.notes : {};
   const eventId = request.headers['x-razorpay-event-id'];
-  const orderId = notes.orderId;
-  const userId = notes.userId;
-  if (typeof eventId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(eventId)
-    || typeof link.id !== 'string' || typeof orderId !== 'string' || typeof userId !== 'string') {
-    sendJson(response, 400, { error: 'Invalid webhook reference.' }); return;
-  }
-  if (!['payment_link.paid', 'payment_link.expired', 'payment_link.cancelled'].includes(eventBody.event)) {
-    sendJson(response, 200, { received: true }); return;
+  let delivery: Awaited<ReturnType<typeof processPaymentWebhookDelivery>>;
+  try {
+    delivery = await db.runTransaction((transaction) => processPaymentWebhookDelivery(
+      rawBody,
+      signature,
+      razorpayWebhookSecret,
+      typeof eventId === 'string' ? eventId : undefined,
+      {
+        hasEvent: async (id) => (await transaction.get(db.collection('razorpayWebhookEvents').doc(id))).exists,
+        getOrder: async (id) => {
+          const snapshot = await transaction.get(db.collection('orders').doc(id));
+          if (!snapshot.exists) return null;
+          const order = snapshot.data()!;
+          return {
+            userId: order.userId, total: order.total, paymentStatus: order.paymentStatus,
+            status: order.status, razorpayPaymentLinkId: order.razorpayPaymentLinkId,
+          };
+        },
+        updateOrder: (id, update) => {
+          const saved: JsonRecord = { ...update, updatedAt: FieldValue.serverTimestamp() };
+          if (update.paymentStatus === 'paid') saved.paidAt = FieldValue.serverTimestamp();
+          delete saved.razorpayPaymentId;
+          const paymentId = update.razorpayPaymentId;
+          if (paymentId !== undefined) saved.razorpayPaymentId = paymentId;
+          transaction.update(db.collection('orders').doc(id), saved);
+        },
+        createEvent: (id, details) => transaction.create(db.collection('razorpayWebhookEvents').doc(id), {
+          ...details, receivedAt: FieldValue.serverTimestamp(),
+        }),
+      },
+    ));
+  } catch {
+    console.error('Razorpay webhook processing failed', { reason: 'firestore_transaction_failed' });
+    sendJson(response, 500, { error: 'Payment event could not be processed. Razorpay may retry.' });
+    return;
   }
 
-  const orderRef = db.collection('orders').doc(orderId);
-  const eventRef = db.collection('razorpayWebhookEvents').doc(eventId);
-  try {
-    await db.runTransaction(async (transaction) => {
-      const [eventSnapshot, orderSnapshot] = await Promise.all([transaction.get(eventRef), transaction.get(orderRef)]);
-      if (eventSnapshot.exists) return;
-      if (!orderSnapshot.exists) throw new Error('Order not found.');
-      const order = orderSnapshot.data()!;
-      if (order.razorpayPaymentLinkId !== link.id || order.userId !== userId) throw new Error('Payment link mismatch.');
-      const updates: JsonRecord = { updatedAt: FieldValue.serverTimestamp() };
-      if (eventBody.event === 'payment_link.paid') {
-        if (link.amount_paid !== Number(order.total) * 100 || link.amount !== Number(order.total) * 100) throw new Error('Paid amount mismatch.');
-        const payment = isRecord(eventPayload.payment) && isRecord(eventPayload.payment.entity) ? eventPayload.payment.entity : {};
-        updates.paymentStatus = 'paid'; updates.status = 'confirmed'; updates.paidAt = FieldValue.serverTimestamp();
-        updates.razorpayPaymentId = typeof payment.id === 'string' ? payment.id : null;
-      } else if (order.paymentStatus === 'pending') {
-        updates.paymentStatus = 'cancelled'; updates.status = 'cancelled';
-      }
-      transaction.update(orderRef, updates);
-      transaction.create(eventRef, { event: eventBody.event, orderId, receivedAt: FieldValue.serverTimestamp() });
-    });
+  if (delivery.result !== 'applied' && delivery.result !== 'duplicate' && delivery.result !== 'ignored') {
+    console.warn('Razorpay webhook was not applied', { reason: delivery.result, event: delivery.event?.event });
+  }
+  if (delivery.httpStatus === 200) {
     sendJson(response, 200, { received: true });
-  } catch {
-    sendJson(response, 400, { error: 'Payment event could not be applied.' });
+  } else {
+    sendJson(response, delivery.httpStatus, { error: 'Payment event could not be applied.' });
   }
 }
 

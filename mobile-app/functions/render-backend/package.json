@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "engines": { "node": "22.x" },
-  "scripts": { "build": "tsc --noEmit false", "start": "node dist/index.js" },
+  "scripts": { "build": "tsc --noEmit false", "test": "npm run build && node --test dist/payment-webhook.test.js", "start": "node dist/index.js" },
   "dependencies": { "firebase-admin": "^13.6.0", "razorpay": "^2.9.6" },
   "devDependencies": { "@types/node": "^22.15.0", "typescript": "^5.8.3" }
 }
