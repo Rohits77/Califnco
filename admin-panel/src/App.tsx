@@ -1,4 +1,5 @@
 import { onAuthStateChanged, signInWithEmailAndPassword, signOut, type User } from 'firebase/auth';
+import { doc, onSnapshot } from 'firebase/firestore';
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 
 import { Icon } from './components/Icon';
@@ -7,7 +8,7 @@ import { StatusBadge } from './components/StatusBadge';
 import { useLiveCollection } from './hooks/use-live-collection';
 import { formatCurrency, formatDate, labelCase } from './lib/format';
 import { retryOrderConfirmationEmail, reviewDealer, saveProduct, setOrderStatus, setServiceStatus } from './lib/admin-actions';
-import { auth, firebaseConfigured } from './lib/firebase';
+import { auth, db, firebaseConfigured } from './lib/firebase';
 import type { DealerApplication, DealerPrice, Order, OrderConfirmationEmail, Product, ProductCategory, ServiceBooking, StockStatus, UserProfile } from './types';
 import { productCategories } from './types';
 
@@ -91,14 +92,13 @@ function AdminWorkspace({ user }: { user: User }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState<{ text: string; kind: 'success' | 'error' } | null>(null);
   const orders = useLiveCollection<Order>('orders');
-  const orderEmails = useLiveCollection<OrderConfirmationEmail>('orderConfirmationEmails');
   const users = useLiveCollection<UserProfile>('users');
   const dealers = useLiveCollection<DealerApplication>('dealerApplications');
   const products = useLiveCollection<Product>('products');
   const dealerPrices = useLiveCollection<DealerPrice>('dealerPrices');
   const services = useLiveCollection<ServiceBooking>('serviceBookings');
-  const loading = orders.loading || orderEmails.loading || users.loading || dealers.loading || products.loading || dealerPrices.loading || services.loading;
-  const allErrors = [orders.error, orderEmails.error, users.error, dealers.error, products.error, dealerPrices.error, services.error].filter(Boolean);
+  const loading = orders.loading || users.loading || dealers.loading || products.loading || dealerPrices.loading || services.loading;
+  const allErrors = [orders.error, users.error, dealers.error, products.error, dealerPrices.error, services.error].filter(Boolean);
   const fire = async (action: () => Promise<unknown>, success: string) => {
     try { await action(); setToast({ text: success, kind: 'success' }); }
     catch (reason) { setToast({ text: reason instanceof Error ? reason.message : 'That change could not be saved.', kind: 'error' }); }
@@ -128,7 +128,7 @@ function AdminWorkspace({ user }: { user: User }) {
         {allErrors.length ? <div className="error-banner page-error" role="alert"><strong>Some live data could not be loaded.</strong> {allErrors[0]}</div> : null}
         {loading ? <div className="loading-inline"><span className="spinner spinner-small" /> Syncing your store data…</div> : null}
         {page === 'overview' ? <Overview orders={orders.rows} users={users.rows} dealers={dealers.rows} services={services.rows} products={products.rows} loading={loading} onNavigate={selectPage} /> : null}
-        {page === 'orders' ? <OrdersPage orders={orders.rows} orderEmails={orderEmails.rows} users={users.rows} loading={orders.loading} run={fire} onRetryEmail={(orderId) => fire(() => retryOrderConfirmationEmail(user, orderId), 'Order confirmation email sent.')} /> : null}
+        {page === 'orders' ? <OrdersPage orders={orders.rows} users={users.rows} loading={orders.loading} run={fire} onRetryEmail={(orderId) => fire(() => retryOrderConfirmationEmail(user, orderId), 'Order confirmation email sent.')} /> : null}
         {page === 'dealers' ? <DealersPage applications={dealers.rows} user={user} loading={dealers.loading} run={fire} /> : null}
         {page === 'products' ? <ProductsPage products={products.rows} dealerPrices={dealerPrices.rows} loading={products.loading} run={fire} /> : null}
         {page === 'service' ? <ServicePage services={services.rows} users={users.rows} loading={services.loading} run={fire} /> : null}
@@ -168,24 +168,46 @@ function Overview({ orders, users, dealers, services, products, loading, onNavig
   </>;
 }
 
-function OrdersPage({ orders, orderEmails, users, loading, run, onRetryEmail }: { orders: Order[]; orderEmails: OrderConfirmationEmail[]; users: UserProfile[]; loading: boolean; run: (action: () => Promise<unknown>, success: string) => Promise<void>; onRetryEmail: (orderId: string) => Promise<void> }) {
+function OrdersPage({ orders, users, loading, run, onRetryEmail }: { orders: Order[]; users: UserProfile[]; loading: boolean; run: (action: () => Promise<unknown>, success: string) => Promise<void>; onRetryEmail: (orderId: string) => Promise<void> }) {
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Order | null>(null);
   const filtered = useMemo(() => orders.filter((order) => `${order.id} ${order.userId} ${profileName(users, order.userId)}`.toLowerCase().includes(search.toLowerCase())).sort((a, b) => timestamp(b.createdAt) - timestamp(a.createdAt)), [orders, users, search]);
   return <><section className="panel data-panel"><div className="panel-heading panel-heading-wrap"><div><h2>All orders <span className="count-chip">{orders.length}</span></h2><p>Orders are synchronized live from the customer app.</p></div><SearchBox value={search} onChange={setSearch} placeholder="Search order or customer" /></div>{loading ? <PanelLoading /> : filtered.length ? <div className="table-scroll"><table><thead><tr><th>ORDER ID</th><th>CUSTOMER</th><th>ITEMS</th><th>DATE</th><th>TOTAL</th><th>PAYMENT</th><th>STATUS</th><th /></tr></thead><tbody>{filtered.map((order) => <tr key={order.id}><td className="order-code">#{shortId(order.id)}</td><td><span className="table-primary">{profileName(users, order.userId)}</span><small className="table-secondary">{order.userId.slice(0, 9)}…</small></td><td>{order.items?.reduce((sum, item) => sum + item.quantity, 0) ?? 0} items</td><td>{formatDate(order.createdAt)}</td><td className="amount">{formatCurrency(order.total)}</td><td><StatusBadge value={order.paymentStatus || 'pending'} /></td><td><select className="status-select" aria-label={`Update order ${shortId(order.id)} status`} value={order.status} onChange={(event) => void run(() => setOrderStatus(order.id, event.target.value), 'Order status updated.')}><OrderStatusOptions paymentStatus={order.paymentStatus} /></select></td><td><button className="small-action" onClick={() => setSelected(order)}>Details</button></td></tr>)}</tbody></table></div> : <EmptyState icon="orders" title={search ? 'No matching orders' : 'No orders yet'} detail={search ? 'Try another order ID or customer name.' : 'When a customer places an order in the mobile app, it will appear here automatically.'} />}</section>
-  {selected ? <OrderDetails order={selected} orderEmail={orderEmails.find((item) => item.id === selected.id)} users={users} onRetryEmail={onRetryEmail} onClose={() => setSelected(null)} /> : null}</>;
+  {selected ? <OrderDetails order={selected} users={users} onRetryEmail={onRetryEmail} onClose={() => setSelected(null)} /> : null}</>;
 }
 
-function OrderDetails({ order, orderEmail, users, onRetryEmail, onClose }: { order: Order; orderEmail?: OrderConfirmationEmail; users: UserProfile[]; onRetryEmail: (orderId: string) => Promise<void>; onClose: () => void }) {
+function OrderDetails({ order, users, onRetryEmail, onClose }: { order: Order; users: UserProfile[]; onRetryEmail: (orderId: string) => Promise<void>; onClose: () => void }) {
   const [retryingEmail, setRetryingEmail] = useState(false);
+  const [orderEmail, setOrderEmail] = useState<OrderConfirmationEmail | null>(null);
+  const [emailStatusLoading, setEmailStatusLoading] = useState(true);
+  const [emailStatusError, setEmailStatusError] = useState('');
   const customer = users.find((profile) => profile.id === order.userId);
+  useEffect(() => {
+    setEmailStatusLoading(true);
+    if (!db) {
+      setEmailStatusError('Could not load confirmation email status.');
+      setEmailStatusLoading(false);
+      return;
+    }
+    setOrderEmail(null);
+    setEmailStatusError('');
+    return onSnapshot(doc(db, 'orderConfirmationEmails', order.id), (snapshot) => {
+      setOrderEmail(snapshot.exists() ? { ...snapshot.data(), id: snapshot.id } as OrderConfirmationEmail : null);
+      setEmailStatusError('');
+      setEmailStatusLoading(false);
+    }, () => {
+      setOrderEmail(null);
+      setEmailStatusError('Could not load confirmation email status. Check the Firestore read permission and try again.');
+      setEmailStatusLoading(false);
+    });
+  }, [order.id]);
   const retryEmail = async () => {
     setRetryingEmail(true);
     try { await onRetryEmail(order.id); }
     finally { setRetryingEmail(false); }
   };
   const canRetryEmail = orderEmail?.status === 'failed' && orderEmail.manualRetryUsed !== true;
-  return <Modal title={`Order #${shortId(order.id)}`} onClose={onClose} wide><div className="detail-grid"><div className="detail-section"><h3>Customer</h3><div className="detail-line"><span>Name</span><strong>{customer?.displayName || order.deliveryAddress?.name || 'Customer'}</strong></div><div className="detail-line"><span>Email</span><strong>{customer?.email || 'Not on profile'}</strong></div><div className="detail-line"><span>Account ID</span><strong className="mono-text">{order.userId}</strong></div></div><div className="detail-section"><h3>Delivery</h3><div className="detail-line"><span>Recipient</span><strong>{order.deliveryAddress?.name || '—'}</strong></div><div className="detail-line"><span>Phone</span><strong>{order.deliveryAddress?.phone || '—'}</strong></div><p className="address-copy">{order.deliveryAddress ? `${order.deliveryAddress.line}, ${order.deliveryAddress.city} ${order.deliveryAddress.postalCode}` : 'No delivery details on this order.'}</p></div></div><div className="detail-section item-section"><h3>Products</h3>{order.items?.length ? order.items.map((item, index) => <div className="order-line" key={`${item.productId}-${index}`}><span className="line-number">{String(index + 1).padStart(2, '0')}</span><span className="line-product"><strong>{item.name}</strong><small>{item.brand} · Qty {item.quantity}</small></span><span className="line-unit">{formatCurrency(item.unitPrice)} each</span><strong className="line-total">{formatCurrency(item.unitPrice * item.quantity)}</strong></div>) : <p className="muted">No item detail in this order record.</p>}</div><div className="order-total-box"><div><span>Subtotal</span><strong>{formatCurrency(order.subtotal)}</strong></div><div><span>Payment</span><StatusBadge value={order.paymentStatus || 'pending'} /></div><div className="grand-total"><span>Order total</span><strong>{formatCurrency(order.total)}</strong></div></div>{canRetryEmail ? <div className="detail-section"><div className="detail-line"><span>Confirmation email</span><StatusBadge value={orderEmail.status} /></div><button className="small-action" disabled={retryingEmail} onClick={() => void retryEmail()}>{retryingEmail ? 'Retrying email…' : 'Retry Confirmation Email'}</button></div> : null}</Modal>;
+  return <Modal title={`Order #${shortId(order.id)}`} onClose={onClose} wide><div className="detail-grid"><div className="detail-section"><h3>Customer</h3><div className="detail-line"><span>Name</span><strong>{customer?.displayName || order.deliveryAddress?.name || 'Customer'}</strong></div><div className="detail-line"><span>Email</span><strong>{customer?.email || 'Not on profile'}</strong></div><div className="detail-line"><span>Account ID</span><strong className="mono-text">{order.userId}</strong></div></div><div className="detail-section"><h3>Delivery</h3><div className="detail-line"><span>Recipient</span><strong>{order.deliveryAddress?.name || '—'}</strong></div><div className="detail-line"><span>Phone</span><strong>{order.deliveryAddress?.phone || '—'}</strong></div><p className="address-copy">{order.deliveryAddress ? `${order.deliveryAddress.line}, ${order.deliveryAddress.city} ${order.deliveryAddress.postalCode}` : 'No delivery details on this order.'}</p></div></div><div className="detail-section item-section"><h3>Products</h3>{order.items?.length ? order.items.map((item, index) => <div className="order-line" key={`${item.productId}-${index}`}><span className="line-number">{String(index + 1).padStart(2, '0')}</span><span className="line-product"><strong>{item.name}</strong><small>{item.brand} · Qty {item.quantity}</small></span><span className="line-unit">{formatCurrency(item.unitPrice)} each</span><strong className="line-total">{formatCurrency(item.unitPrice * item.quantity)}</strong></div>) : <p className="muted">No item detail in this order record.</p>}</div><div className="order-total-box"><div><span>Subtotal</span><strong>{formatCurrency(order.subtotal)}</strong></div><div><span>Payment</span><StatusBadge value={order.paymentStatus || 'pending'} /></div><div className="grand-total"><span>Order total</span><strong>{formatCurrency(order.total)}</strong></div></div>{emailStatusLoading ? <p className="muted">Checking confirmation email status…</p> : null}{emailStatusError ? <p className="error-banner" role="alert">{emailStatusError}</p> : null}{!emailStatusLoading && !emailStatusError && !orderEmail ? <p className="muted">No confirmation email record exists for this order.</p> : null}{canRetryEmail ? <div className="detail-section"><div className="detail-line"><span>Confirmation email</span><StatusBadge value={orderEmail.status} /></div><button className="small-action" disabled={retryingEmail} onClick={() => void retryEmail()}>{retryingEmail ? 'Retrying email…' : 'Retry Confirmation Email'}</button></div> : null}</Modal>;
 }
 
 function OrderStatusOptions({ paymentStatus }: { paymentStatus: string }) {
