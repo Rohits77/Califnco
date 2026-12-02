@@ -95,8 +95,9 @@ test('duplicate delivery is idempotent', async () => {
     },
     async mark(id, status) { emailStatuses.set(id, status); },
   };
-  await deliverOrderConfirmationEmail(orderId, emailStore, async () => { sentOrders.push(orderId); });
-  await deliverOrderConfirmationEmail(orderId, emailStore, async () => { sentOrders.push(orderId); });
+  const testLogger = { info() {}, warn() {} };
+  await deliverOrderConfirmationEmail(orderId, emailStore, async () => { sentOrders.push(orderId); }, testLogger);
+  await deliverOrderConfirmationEmail(orderId, emailStore, async () => { sentOrders.push(orderId); }, testLogger);
   assert.equal(first.result, 'applied');
   assert.equal(second.result, 'duplicate');
   assert.equal(store.eventIds.size, 1);

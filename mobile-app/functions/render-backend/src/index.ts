@@ -153,10 +153,7 @@ const orderEmailStore: OrderEmailStore = {
 };
 
 async function sendOrderConfirmationEmail(orderId: string) {
-  const result = await deliverOrderConfirmationEmail(orderId, orderEmailStore, emailJsOrderSender);
-  if (result.status === 'failed') {
-    console.warn('Order confirmation email was not sent', { reason: result.reason });
-  }
+  await deliverOrderConfirmationEmail(orderId, orderEmailStore, emailJsOrderSender);
 }
 
 async function readBody(request: IncomingMessage): Promise<Buffer> {
@@ -359,7 +356,13 @@ async function handleWebhook(request: IncomingMessage, response: ServerResponse)
   }
   if (delivery.httpStatus === 200 && delivery.event?.event === 'payment_link.paid'
     && (delivery.result === 'applied' || delivery.result === 'duplicate')) {
-    await sendOrderConfirmationEmail(delivery.event.orderId);
+    try {
+      await sendOrderConfirmationEmail(delivery.event.orderId);
+    } catch {
+      console.warn('email_notification_failed', {
+        orderId: delivery.event.orderId, outcome: 'failed', reason: 'notification_store_unavailable',
+      });
+    }
   }
   if (delivery.httpStatus === 200) {
     sendJson(response, 200, { received: true });

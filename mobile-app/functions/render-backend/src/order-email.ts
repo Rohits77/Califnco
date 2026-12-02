@@ -41,6 +41,17 @@ export type OrderEmailDeliveryResult =
   | { status: 'sent' | 'duplicate' }
   | { status: 'failed'; reason: OrderEmailFailureReason };
 
+export type OrderEmailLogFields = {
+  orderId: string;
+  outcome: 'started' | 'sent' | 'failed';
+  reason?: OrderEmailFailureReason;
+};
+
+export interface OrderEmailLogger {
+  info(event: string, fields: OrderEmailLogFields): void;
+  warn(event: string, fields: OrderEmailLogFields): void;
+}
+
 let nextEmailJsRequestAt = 0;
 let emailJsQueue: Promise<void> = Promise.resolve();
 
@@ -97,14 +108,22 @@ export async function deliverOrderConfirmationEmail(
   orderId: string,
   store: OrderEmailStore,
   send: (params: OrderEmailTemplateParams) => Promise<void>,
+  logger: OrderEmailLogger = console,
 ): Promise<OrderEmailDeliveryResult> {
+  const logFailure = (reason: OrderEmailFailureReason) => {
+    try { logger.warn('email_notification_failed', { orderId, outcome: 'failed', reason }); } catch { /* Logging must not affect payment handling. */ }
+  };
+
   let claimed: boolean;
   try {
     claimed = await store.claim(orderId);
   } catch {
+    logFailure('notification_store_unavailable');
     return { status: 'failed', reason: 'notification_store_unavailable' };
   }
   if (!claimed) return { status: 'duplicate' };
+
+  try { logger.info('email_notification_started', { orderId, outcome: 'started' }); } catch { /* Logging must not affect email delivery. */ }
 
   try {
     const params = await store.loadTemplateParams(orderId);
@@ -115,15 +134,19 @@ export async function deliverOrderConfirmationEmail(
     try {
       await store.mark(orderId, 'failed', reason);
     } catch {
+      logFailure('notification_status_update_failed');
       return { status: 'failed', reason: 'notification_status_update_failed' };
     }
+    logFailure(reason);
     return { status: 'failed', reason };
   }
 
+  try { logger.info('email_notification_sent', { orderId, outcome: 'sent' }); } catch { /* Logging must not affect payment handling. */ }
   try {
     await store.mark(orderId, 'sent');
     return { status: 'sent' };
   } catch {
+    logFailure('notification_status_update_failed');
     return { status: 'failed', reason: 'notification_status_update_failed' };
   }
 }

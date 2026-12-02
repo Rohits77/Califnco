@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   createEmailJsOrderSender,
   deliverOrderConfirmationEmail,
+  type OrderEmailLogFields,
   type OrderEmailStore,
   type OrderEmailTemplateParams,
 } from './order-email.js';
@@ -31,8 +32,18 @@ function makeStore() {
   return { store, status: () => status, failureReason: () => failureReason };
 }
 
+function makeLogger() {
+  const entries: Array<{ event: string; fields: OrderEmailLogFields }> = [];
+  return {
+    entries,
+    info(event: string, fields: OrderEmailLogFields) { entries.push({ event, fields }); },
+    warn(event: string, fields: OrderEmailLogFields) { entries.push({ event, fields }); },
+  };
+}
+
 test('sends the trusted template parameters through the EmailJS REST API', async () => {
   const saved = makeStore();
+  const logger = makeLogger();
   let requestBody: Record<string, unknown> | undefined;
   const send = createEmailJsOrderSender({
     serviceId: 'service_test', templateId: 'template_test', publicKey: 'public_test', privateKey: 'private_test',
@@ -41,7 +52,7 @@ test('sends the trusted template parameters through the EmailJS REST API', async
     return new Response('OK', { status: 200 });
   }, async () => undefined);
 
-  const result = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send);
+  const result = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send, logger);
 
   assert.deepEqual(result, { status: 'sent' });
   assert.equal(saved.status(), 'sent');
@@ -50,10 +61,15 @@ test('sends the trusted template parameters through the EmailJS REST API', async
   assert.equal(requestBody?.user_id, 'public_test');
   assert.equal(requestBody?.accessToken, 'private_test');
   assert.deepEqual(requestBody?.template_params, templateParams);
+  assert.deepEqual(logger.entries, [
+    { event: 'email_notification_started', fields: { orderId: templateParams.order_id, outcome: 'started' } },
+    { event: 'email_notification_sent', fields: { orderId: templateParams.order_id, outcome: 'sent' } },
+  ]);
 });
 
 test('EmailJS failure is recorded safely and is not retried by another delivery attempt', async () => {
   const saved = makeStore();
+  const logger = makeLogger();
   let sends = 0;
   const send = createEmailJsOrderSender({
     serviceId: 'service_test', templateId: 'template_test', publicKey: 'public_test', privateKey: 'private_test',
@@ -62,12 +78,37 @@ test('EmailJS failure is recorded safely and is not retried by another delivery 
     return new Response('Private provider detail is not logged or stored', { status: 503 });
   }, async () => undefined);
 
-  const first = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send);
-  const second = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send);
+  const first = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send, logger);
+  const second = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send, logger);
 
   assert.deepEqual(first, { status: 'failed', reason: 'emailjs_server_error' });
   assert.deepEqual(second, { status: 'duplicate' });
   assert.equal(saved.status(), 'failed');
   assert.equal(saved.failureReason(), 'emailjs_server_error');
   assert.equal(sends, 1);
+  assert.deepEqual(logger.entries, [
+    { event: 'email_notification_started', fields: { orderId: templateParams.order_id, outcome: 'started' } },
+    { event: 'email_notification_failed', fields: { orderId: templateParams.order_id, outcome: 'failed', reason: 'emailjs_server_error' } },
+  ]);
+});
+
+test('missing EmailJS configuration is recorded and logged without making a request', async () => {
+  const saved = makeStore();
+  const logger = makeLogger();
+  let requests = 0;
+  const send = createEmailJsOrderSender({}, async () => {
+    requests += 1;
+    return new Response('unexpected', { status: 200 });
+  }, async () => undefined);
+
+  const result = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send, logger);
+
+  assert.deepEqual(result, { status: 'failed', reason: 'emailjs_not_configured' });
+  assert.equal(saved.status(), 'failed');
+  assert.equal(saved.failureReason(), 'emailjs_not_configured');
+  assert.equal(requests, 0);
+  assert.deepEqual(logger.entries, [
+    { event: 'email_notification_started', fields: { orderId: templateParams.order_id, outcome: 'started' } },
+    { event: 'email_notification_failed', fields: { orderId: templateParams.order_id, outcome: 'failed', reason: 'emailjs_not_configured' } },
+  ]);
 });
