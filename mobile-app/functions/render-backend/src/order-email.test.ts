@@ -64,7 +64,7 @@ function makeManualRetryStore(overrides: {
     async claim() { return false; },
     async claimManualRetry(): Promise<ManualOrderEmailClaimResult> {
       if (order.paymentStatus !== 'paid') return 'order_not_paid';
-      if (order.status !== 'confirmed') return 'order_not_confirmed';
+      if (order.status !== 'confirmed' && order.status !== 'shipped') return 'order_not_confirmed';
       if (notification.status !== 'failed') return 'notification_not_failed';
       if (notification.manualRetryUsed) return 'manual_retry_already_used';
       notification.status = 'sending';
@@ -93,6 +93,36 @@ test('admin retry sends once after atomically claiming an eligible paid order', 
   assert.equal(saved.notification.manualRetryUsed, true);
   assert.deepEqual(saved.order, { paymentStatus: 'paid', status: 'confirmed' });
   assert.equal(sends, 1);
+});
+
+test('manual retry allows a paid shipped order without changing its status', async () => {
+  const saved = makeManualRetryStore({ orderStatus: 'shipped' });
+  let sends = 0;
+  const result = await handleAdminOrderEmailRetry(
+    'Bearer trusted-admin-token', { orderId: templateParams.order_id }, verifyAdminToken,
+    saved.store, async () => { sends += 1; }, makeLogger(),
+  );
+
+  assert.deepEqual(result, { httpStatus: 200, body: { status: 'sent' } });
+  assert.equal(saved.order.paymentStatus, 'paid');
+  assert.equal(saved.order.status, 'shipped');
+  assert.equal(saved.notification.manualRetryUsed, true);
+  assert.equal(sends, 1);
+});
+
+test('manual retry rejects a paid cancelled order without sending', async () => {
+  const saved = makeManualRetryStore({ orderStatus: 'cancelled' });
+  let sends = 0;
+  const result = await handleAdminOrderEmailRetry(
+    'Bearer trusted-admin-token', { orderId: templateParams.order_id }, verifyAdminToken,
+    saved.store, async () => { sends += 1; }, makeLogger(),
+  );
+
+  assert.equal(result.httpStatus, 409);
+  assert.equal((result.body as { reason: string }).reason, 'order_not_confirmed');
+  assert.equal(saved.order.status, 'cancelled');
+  assert.equal(saved.notification.status, 'failed');
+  assert.equal(sends, 0);
 });
 
 test('manual retry rejects a caller without the trusted admin claim', async () => {

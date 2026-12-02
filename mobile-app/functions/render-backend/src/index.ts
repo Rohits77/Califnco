@@ -158,7 +158,7 @@ const orderEmailStore: ManualOrderEmailRetryStore = {
       if (!orderSnapshot.exists) return 'order_not_found';
       const order = orderSnapshot.data()!;
       if (order.paymentStatus !== 'paid') return 'order_not_paid';
-      if (order.status !== 'confirmed') return 'order_not_confirmed';
+      if (order.status !== 'confirmed' && order.status !== 'shipped') return 'order_not_confirmed';
 
       const notificationSnapshot = await transaction.get(notificationRef);
       if (!notificationSnapshot.exists) return 'notification_not_found';
