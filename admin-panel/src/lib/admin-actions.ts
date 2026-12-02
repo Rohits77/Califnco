@@ -25,7 +25,7 @@ export async function retryOrderConfirmationEmail(user: User, orderId: string) {
       body: JSON.stringify({ orderId }),
     });
   } catch {
-    throw new Error('Could not reach the email retry service. Please try again.');
+    throw new Error('The email retry request was blocked or unreachable. Check the admin site origin configured for CORS in Render.');
   }
   let result: { error?: string; status?: string; reason?: string } = {};
   try { result = await response.json() as typeof result; } catch { /* Use a clear fallback below. */ }

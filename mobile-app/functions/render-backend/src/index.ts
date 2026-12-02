@@ -3,6 +3,7 @@ import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'fireb
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import Razorpay from 'razorpay';
+import { getAdminRetryCorsHeaders, getAdminRetryCorsRejectionReason } from './admin-retry-cors.js';
 import { createEmailJsOrderSender, deliverOrderConfirmationEmail, handleAdminOrderEmailRetry, type ManualOrderEmailRetryStore, type OrderEmailFailureReason, type OrderEmailTemplateParams } from './order-email.js';
 import { processPaymentWebhookDelivery } from './payment-webhook.js';
 
@@ -17,6 +18,15 @@ const serviceAccountValue = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
 const razorpayKeyId = process.env.RAZORPAY_KEY_ID;
 const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
 const razorpayWebhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET ?? '';
+const adminPanelOrigin = (() => {
+  const configuredOrigin = process.env.ADMIN_PANEL_ORIGIN?.trim();
+  if (!configuredOrigin) return '';
+  try {
+    const url = new URL(configuredOrigin);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : '';
+  } catch { return ''; }
+})();
+const adminRetryPath = '/api/admin/order-confirmation/retry';
 
 if (!projectId || !serviceAccountValue || !razorpayKeyId || !razorpayKeySecret || !razorpayWebhookSecret) {
   throw new Error('Required Firebase and Razorpay server environment is missing.');
@@ -416,10 +426,38 @@ async function handleWebhook(request: IncomingMessage, response: ServerResponse)
 
 const server = createServer(async (request, response) => {
   const url = new URL(request.url ?? '/', 'http://localhost');
+  if (url.pathname === adminRetryPath && request.method === 'OPTIONS') {
+    const corsHeaders = getAdminRetryCorsHeaders(request.headers.origin, adminPanelOrigin);
+    if (!corsHeaders) {
+      console.warn('admin_retry_cors_rejected', {
+        reason: getAdminRetryCorsRejectionReason(request.headers.origin, adminPanelOrigin),
+      });
+      sendJson(response, 403, { error: 'Admin panel origin is not allowed.' });
+      return;
+    }
+    response.writeHead(204, corsHeaders);
+    response.end();
+    return;
+  }
+  if (url.pathname === adminRetryPath && request.method === 'POST') {
+    const origin = request.headers.origin;
+    const corsHeaders = getAdminRetryCorsHeaders(origin, adminPanelOrigin);
+    if (origin && !corsHeaders) {
+      console.warn('admin_retry_cors_rejected', {
+        reason: getAdminRetryCorsRejectionReason(origin, adminPanelOrigin),
+      });
+      sendJson(response, 403, { error: 'Admin panel origin is not allowed.' });
+      return;
+    }
+    if (corsHeaders) {
+      for (const [name, value] of Object.entries(corsHeaders)) response.setHeader(name, value);
+    }
+    await handleManualOrderEmailRetry(request, response);
+    return;
+  }
   if (request.method === 'GET' && url.pathname === '/health') { sendJson(response, 200, { ok: true }); return; }
   if (request.method === 'POST' && url.pathname === '/api/checkout/create') { await createCheckout(request, response); return; }
   if (request.method === 'POST' && url.pathname === '/api/razorpay/webhook') { await handleWebhook(request, response); return; }
-  if (request.method === 'POST' && url.pathname === '/api/admin/order-confirmation/retry') { await handleManualOrderEmailRetry(request, response); return; }
   sendJson(response, 404, { error: 'Not found.' });
 });
 
