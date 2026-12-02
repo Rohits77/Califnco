@@ -12,13 +12,18 @@ export type OrderEmailFailureReason =
   | 'emailjs_rate_limited'
   | 'emailjs_server_error'
   | 'emailjs_rejected'
+  | 'emailjs_recipient_rejected'
+  | 'emailjs_template_rejected'
+  | 'emailjs_service_rejected'
+  | 'emailjs_credentials_rejected'
+  | 'emailjs_http_rejected'
   | 'emailjs_network_error'
   | 'notification_data_unavailable'
   | 'notification_store_unavailable'
   | 'notification_status_update_failed';
 
 export class OrderEmailFailure extends Error {
-  constructor(readonly reason: OrderEmailFailureReason) {
+  constructor(readonly reason: OrderEmailFailureReason, readonly httpStatus?: number) {
     super(reason);
     this.name = 'OrderEmailFailure';
   }
@@ -34,17 +39,18 @@ export type EmailJsConfig = {
 export interface OrderEmailStore {
   claim(orderId: string): Promise<boolean>;
   loadTemplateParams(orderId: string): Promise<OrderEmailTemplateParams | null>;
-  mark(orderId: string, status: 'sent' | 'failed', reason?: OrderEmailFailureReason): Promise<void>;
+  mark(orderId: string, status: 'sent' | 'failed', reason?: OrderEmailFailureReason, httpStatus?: number): Promise<void>;
 }
 
 export type OrderEmailDeliveryResult =
   | { status: 'sent' | 'duplicate' }
-  | { status: 'failed'; reason: OrderEmailFailureReason };
+  | { status: 'failed'; reason: OrderEmailFailureReason; httpStatus?: number };
 
 export type OrderEmailLogFields = {
   orderId: string;
   outcome: 'started' | 'sent' | 'failed';
   reason?: OrderEmailFailureReason;
+  httpStatus?: number;
 };
 
 export interface OrderEmailLogger {
@@ -63,6 +69,30 @@ async function waitForEmailJsRateLimit(): Promise<void> {
   });
   emailJsQueue = slot.then(() => undefined, () => undefined);
   await slot;
+}
+
+function getSafeEmailJsErrorReason(status: number, body: string): OrderEmailFailureReason {
+  let message = body;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (typeof parsed === 'string') message = parsed;
+    else if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>;
+      const candidate = [record.text, record.message, record.error, record.code, record.description]
+        .find((value): value is string => typeof value === 'string');
+      if (candidate) message = candidate;
+    }
+  } catch { /* EmailJS may return plain text. */ }
+
+  const normalized = message.toLowerCase();
+  if (/recipient.*(corrupt|invalid|missing|required)/.test(normalized)) return 'emailjs_recipient_rejected';
+  if (/template(?:_id| id)?.*(invalid|not found|does not exist|required|missing)/.test(normalized)) return 'emailjs_template_rejected';
+  if (/service(?:_id| id)?.*(invalid|not found|does not exist|required|missing)/.test(normalized)) return 'emailjs_service_rejected';
+  if (/(user_id|public key|access.?token|private key|unauthori[sz]ed|forbidden)/.test(normalized)) return 'emailjs_credentials_rejected';
+  if (status === 429) return 'emailjs_rate_limited';
+  if (status >= 500) return 'emailjs_server_error';
+  if (status === 400 || status === 422) return 'emailjs_http_rejected';
+  return 'emailjs_rejected';
 }
 
 export function createEmailJsOrderSender(
@@ -97,9 +127,9 @@ export function createEmailJsOrderSender(
       throw new OrderEmailFailure('emailjs_network_error');
     }
     if (!response.ok) {
-      throw new OrderEmailFailure(response.status === 429
-        ? 'emailjs_rate_limited'
-        : response.status >= 500 ? 'emailjs_server_error' : 'emailjs_rejected');
+      let responseBody = '';
+      try { responseBody = (await response.text()).slice(0, 4096); } catch { /* Keep status-based diagnostics if body reading fails. */ }
+      throw new OrderEmailFailure(getSafeEmailJsErrorReason(response.status, responseBody), response.status);
     }
   };
 }
@@ -110,8 +140,8 @@ export async function deliverOrderConfirmationEmail(
   send: (params: OrderEmailTemplateParams) => Promise<void>,
   logger: OrderEmailLogger = console,
 ): Promise<OrderEmailDeliveryResult> {
-  const logFailure = (reason: OrderEmailFailureReason) => {
-    try { logger.warn('email_notification_failed', { orderId, outcome: 'failed', reason }); } catch { /* Logging must not affect payment handling. */ }
+  const logFailure = (reason: OrderEmailFailureReason, httpStatus?: number) => {
+    try { logger.warn('email_notification_failed', { orderId, outcome: 'failed', reason, ...(httpStatus ? { httpStatus } : {}) }); } catch { /* Logging must not affect payment handling. */ }
   };
 
   let claimed: boolean;
@@ -131,14 +161,15 @@ export async function deliverOrderConfirmationEmail(
     await send(params);
   } catch (error) {
     const reason = error instanceof OrderEmailFailure ? error.reason : 'notification_data_unavailable';
+    const httpStatus = error instanceof OrderEmailFailure ? error.httpStatus : undefined;
     try {
-      await store.mark(orderId, 'failed', reason);
+      await store.mark(orderId, 'failed', reason, httpStatus);
     } catch {
       logFailure('notification_status_update_failed');
       return { status: 'failed', reason: 'notification_status_update_failed' };
     }
-    logFailure(reason);
-    return { status: 'failed', reason };
+    logFailure(reason, httpStatus);
+    return { status: 'failed', reason, ...(httpStatus ? { httpStatus } : {}) };
   }
 
   try { logger.info('email_notification_sent', { orderId, outcome: 'sent' }); } catch { /* Logging must not affect payment handling. */ }

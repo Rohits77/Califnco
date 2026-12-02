@@ -141,11 +141,12 @@ const orderEmailStore: OrderEmailStore = {
     });
   },
   loadTemplateParams: loadOrderEmailTemplateParams,
-  async mark(orderId, status, reason?: OrderEmailFailureReason) {
+  async mark(orderId, status, reason?: OrderEmailFailureReason, httpStatus?: number) {
     const notificationRef = db.collection('orderConfirmationEmails').doc(orderId);
     await notificationRef.set({
       status,
       failureReason: reason ?? FieldValue.delete(),
+      failureHttpStatus: httpStatus ?? FieldValue.delete(),
       updatedAt: FieldValue.serverTimestamp(),
       ...(status === 'sent' ? { sentAt: FieldValue.serverTimestamp() } : {}),
     }, { merge: true });

@@ -20,6 +20,7 @@ const templateParams: OrderEmailTemplateParams = {
 function makeStore() {
   let status = 'pending';
   let failureReason: string | undefined;
+  let failureHttpStatus: number | undefined;
   const store: OrderEmailStore = {
     async claim() {
       if (status !== 'pending') return false;
@@ -27,9 +28,9 @@ function makeStore() {
       return true;
     },
     async loadTemplateParams() { return templateParams; },
-    async mark(_orderId, nextStatus, reason) { status = nextStatus; failureReason = reason; },
+    async mark(_orderId, nextStatus, reason, httpStatus) { status = nextStatus; failureReason = reason; failureHttpStatus = httpStatus; },
   };
-  return { store, status: () => status, failureReason: () => failureReason };
+  return { store, status: () => status, failureReason: () => failureReason, failureHttpStatus: () => failureHttpStatus };
 }
 
 function makeLogger() {
@@ -81,15 +82,33 @@ test('EmailJS failure is recorded safely and is not retried by another delivery 
   const first = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send, logger);
   const second = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send, logger);
 
-  assert.deepEqual(first, { status: 'failed', reason: 'emailjs_server_error' });
+  assert.deepEqual(first, { status: 'failed', reason: 'emailjs_server_error', httpStatus: 503 });
   assert.deepEqual(second, { status: 'duplicate' });
   assert.equal(saved.status(), 'failed');
   assert.equal(saved.failureReason(), 'emailjs_server_error');
+  assert.equal(saved.failureHttpStatus(), 503);
   assert.equal(sends, 1);
   assert.deepEqual(logger.entries, [
     { event: 'email_notification_started', fields: { orderId: templateParams.order_id, outcome: 'started' } },
-    { event: 'email_notification_failed', fields: { orderId: templateParams.order_id, outcome: 'failed', reason: 'emailjs_server_error' } },
+    { event: 'email_notification_failed', fields: { orderId: templateParams.order_id, outcome: 'failed', reason: 'emailjs_server_error', httpStatus: 503 } },
   ]);
+});
+
+test('maps EmailJS 422 recipient rejection to a safe code without logging the response body', async () => {
+  const saved = makeStore();
+  const logger = makeLogger();
+  const sensitiveResponseText = 'The recipients address is corrupted for private-customer@example.test';
+  const send = createEmailJsOrderSender({
+    serviceId: 'service_test', templateId: 'template_test', publicKey: 'public_test', privateKey: 'private_test',
+  }, async () => new Response(JSON.stringify({ text: sensitiveResponseText }), { status: 422 }), async () => undefined);
+
+  const result = await deliverOrderConfirmationEmail(templateParams.order_id, saved.store, send, logger);
+
+  assert.deepEqual(result, { status: 'failed', reason: 'emailjs_recipient_rejected', httpStatus: 422 });
+  assert.equal(saved.failureReason(), 'emailjs_recipient_rejected');
+  assert.equal(saved.failureHttpStatus(), 422);
+  assert.equal(JSON.stringify(logger.entries).includes('private-customer@example.test'), false);
+  assert.equal(JSON.stringify(logger.entries).includes(sensitiveResponseText), false);
 });
 
 test('missing EmailJS configuration is recorded and logged without making a request', async () => {
