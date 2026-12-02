@@ -4,6 +4,10 @@ import test from 'node:test';
 import {
   createEmailJsOrderSender,
   deliverOrderConfirmationEmail,
+  handleAdminOrderEmailRetry,
+  OrderEmailFailure,
+  type ManualOrderEmailClaimResult,
+  type ManualOrderEmailRetryStore,
   type OrderEmailLogFields,
   type OrderEmailStore,
   type OrderEmailTemplateParams,
@@ -41,6 +45,119 @@ function makeLogger() {
     warn(event: string, fields: OrderEmailLogFields) { entries.push({ event, fields }); },
   };
 }
+
+function makeManualRetryStore(overrides: {
+  paymentStatus?: string;
+  orderStatus?: string;
+  notificationStatus?: string;
+  manualRetryUsed?: boolean;
+} = {}) {
+  const order = {
+    paymentStatus: overrides.paymentStatus ?? 'paid',
+    status: overrides.orderStatus ?? 'confirmed',
+  };
+  const notification = {
+    status: overrides.notificationStatus ?? 'failed',
+    manualRetryUsed: overrides.manualRetryUsed ?? false,
+  };
+  const store: ManualOrderEmailRetryStore = {
+    async claim() { return false; },
+    async claimManualRetry(): Promise<ManualOrderEmailClaimResult> {
+      if (order.paymentStatus !== 'paid') return 'order_not_paid';
+      if (order.status !== 'confirmed') return 'order_not_confirmed';
+      if (notification.status !== 'failed') return 'notification_not_failed';
+      if (notification.manualRetryUsed) return 'manual_retry_already_used';
+      notification.status = 'sending';
+      notification.manualRetryUsed = true;
+      return 'claimed';
+    },
+    async loadTemplateParams() { return templateParams; },
+    async mark(_orderId, status) { notification.status = status; },
+  };
+  return { store, order, notification };
+}
+
+const verifyAdminToken = async (token: string) => ({ admin: token === 'trusted-admin-token' });
+
+test('admin retry sends once after atomically claiming an eligible paid order', async () => {
+  const saved = makeManualRetryStore();
+  const logger = makeLogger();
+  let sends = 0;
+  const result = await handleAdminOrderEmailRetry(
+    'Bearer trusted-admin-token', { orderId: templateParams.order_id }, verifyAdminToken,
+    saved.store, async () => { sends += 1; }, logger,
+  );
+
+  assert.deepEqual(result, { httpStatus: 200, body: { status: 'sent' } });
+  assert.equal(saved.notification.status, 'sent');
+  assert.equal(saved.notification.manualRetryUsed, true);
+  assert.deepEqual(saved.order, { paymentStatus: 'paid', status: 'confirmed' });
+  assert.equal(sends, 1);
+});
+
+test('manual retry rejects a caller without the trusted admin claim', async () => {
+  const saved = makeManualRetryStore();
+  let claimsAttempted = 0;
+  const result = await handleAdminOrderEmailRetry(
+    'Bearer customer-token', { orderId: templateParams.order_id }, async () => { claimsAttempted += 1; return { admin: false }; },
+    saved.store, async () => assert.fail('Unauthorized caller must not send email.'), makeLogger(),
+  );
+
+  assert.equal(result.httpStatus, 403);
+  assert.equal(claimsAttempted, 1);
+  assert.equal(saved.notification.status, 'failed');
+});
+
+test('manual retry rejects an unpaid order without sending', async () => {
+  const saved = makeManualRetryStore({ paymentStatus: 'pending' });
+  const result = await handleAdminOrderEmailRetry(
+    'Bearer trusted-admin-token', { orderId: templateParams.order_id }, verifyAdminToken,
+    saved.store, async () => assert.fail('Unpaid order must not send email.'), makeLogger(),
+  );
+
+  assert.equal(result.httpStatus, 409);
+  assert.equal((result.body as { reason: string }).reason, 'order_not_paid');
+  assert.equal(saved.notification.status, 'failed');
+});
+
+test('manual retry rejects a notification that is not failed', async () => {
+  const saved = makeManualRetryStore({ notificationStatus: 'sent' });
+  const result = await handleAdminOrderEmailRetry(
+    'Bearer trusted-admin-token', { orderId: templateParams.order_id }, verifyAdminToken,
+    saved.store, async () => assert.fail('Sent notification must not send again.'), makeLogger(),
+  );
+
+  assert.equal(result.httpStatus, 409);
+  assert.equal((result.body as { reason: string }).reason, 'notification_not_failed');
+});
+
+test('a previously used manual retry is rejected even when its attempt failed', async () => {
+  const saved = makeManualRetryStore({ manualRetryUsed: true });
+  let sends = 0;
+  const result = await handleAdminOrderEmailRetry(
+    'Bearer trusted-admin-token', { orderId: templateParams.order_id }, verifyAdminToken,
+    saved.store, async () => { sends += 1; }, makeLogger(),
+  );
+
+  assert.equal(result.httpStatus, 409);
+  assert.equal((result.body as { reason: string }).reason, 'manual_retry_already_used');
+  assert.equal(sends, 0);
+});
+
+test('EmailJS failure leaves the order confirmed and consumes the one retry', async () => {
+  const saved = makeManualRetryStore();
+  const logger = makeLogger();
+  const result = await handleAdminOrderEmailRetry(
+    'Bearer trusted-admin-token', { orderId: templateParams.order_id }, verifyAdminToken,
+    saved.store, async () => { throw new OrderEmailFailure('emailjs_server_error', 503); }, logger,
+  );
+
+  assert.deepEqual(result, { httpStatus: 502, body: { status: 'failed', reason: 'emailjs_server_error', httpStatus: 503 } });
+  assert.equal(saved.notification.status, 'failed');
+  assert.equal(saved.notification.manualRetryUsed, true);
+  assert.deepEqual(saved.order, { paymentStatus: 'paid', status: 'confirmed' });
+  assert.equal(logger.entries.at(-1)?.fields.reason, 'emailjs_server_error');
+});
 
 test('sends the trusted template parameters through the EmailJS REST API', async () => {
   const saved = makeStore();

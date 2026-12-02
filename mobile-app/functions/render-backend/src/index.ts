@@ -3,7 +3,7 @@ import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'fireb
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import Razorpay from 'razorpay';
-import { createEmailJsOrderSender, deliverOrderConfirmationEmail, type OrderEmailFailureReason, type OrderEmailStore, type OrderEmailTemplateParams } from './order-email.js';
+import { createEmailJsOrderSender, deliverOrderConfirmationEmail, handleAdminOrderEmailRetry, type ManualOrderEmailRetryStore, type OrderEmailFailureReason, type OrderEmailTemplateParams } from './order-email.js';
 import { processPaymentWebhookDelivery } from './payment-webhook.js';
 
 type CheckoutItem = { productId: string; quantity: number };
@@ -128,7 +128,7 @@ async function loadOrderEmailTemplateParams(orderId: string): Promise<OrderEmail
   };
 }
 
-const orderEmailStore: OrderEmailStore = {
+const orderEmailStore: ManualOrderEmailRetryStore = {
   async claim(orderId) {
     const notificationRef = db.collection('orderConfirmationEmails').doc(orderId);
     return db.runTransaction(async (transaction) => {
@@ -138,6 +138,30 @@ const orderEmailStore: OrderEmailStore = {
         status: 'sending', attemptedAt: FieldValue.serverTimestamp(), failureReason: FieldValue.delete(),
       });
       return true;
+    });
+  },
+  async claimManualRetry(orderId) {
+    const orderRef = db.collection('orders').doc(orderId);
+    const notificationRef = db.collection('orderConfirmationEmails').doc(orderId);
+    return db.runTransaction(async (transaction) => {
+      const orderSnapshot = await transaction.get(orderRef);
+      if (!orderSnapshot.exists) return 'order_not_found';
+      const order = orderSnapshot.data()!;
+      if (order.paymentStatus !== 'paid') return 'order_not_paid';
+      if (order.status !== 'confirmed') return 'order_not_confirmed';
+
+      const notificationSnapshot = await transaction.get(notificationRef);
+      if (!notificationSnapshot.exists) return 'notification_not_found';
+      const notification = notificationSnapshot.data()!;
+      if (notification.status !== 'failed') return 'notification_not_failed';
+      if (notification.manualRetryUsed === true) return 'manual_retry_already_used';
+
+      transaction.update(notificationRef, {
+        status: 'sending', manualRetryUsed: true,
+        manualRetryAt: FieldValue.serverTimestamp(), attemptedAt: FieldValue.serverTimestamp(),
+        failureReason: FieldValue.delete(), failureHttpStatus: FieldValue.delete(),
+      });
+      return 'claimed';
     });
   },
   loadTemplateParams: loadOrderEmailTemplateParams,
@@ -155,6 +179,24 @@ const orderEmailStore: OrderEmailStore = {
 
 async function sendOrderConfirmationEmail(orderId: string) {
   await deliverOrderConfirmationEmail(orderId, orderEmailStore, emailJsOrderSender);
+}
+
+async function handleManualOrderEmailRetry(request: IncomingMessage, response: ServerResponse) {
+  let body: unknown;
+  try { body = JSON.parse((await readBody(request)).toString('utf8')); }
+  catch { sendJson(response, 400, { error: 'Invalid retry request.' }); return; }
+
+  const result = await handleAdminOrderEmailRetry(
+    request.headers.authorization,
+    body,
+    async (token) => {
+      const decoded = await auth.verifyIdToken(token, true);
+      return { admin: decoded.admin };
+    },
+    orderEmailStore,
+    emailJsOrderSender,
+  );
+  sendJson(response, result.httpStatus, result.body);
 }
 
 async function readBody(request: IncomingMessage): Promise<Buffer> {
@@ -377,6 +419,7 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/health') { sendJson(response, 200, { ok: true }); return; }
   if (request.method === 'POST' && url.pathname === '/api/checkout/create') { await createCheckout(request, response); return; }
   if (request.method === 'POST' && url.pathname === '/api/razorpay/webhook') { await handleWebhook(request, response); return; }
+  if (request.method === 'POST' && url.pathname === '/api/admin/order-confirmation/retry') { await handleManualOrderEmailRetry(request, response); return; }
   sendJson(response, 404, { error: 'Not found.' });
 });
 

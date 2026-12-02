@@ -42,9 +42,27 @@ export interface OrderEmailStore {
   mark(orderId: string, status: 'sent' | 'failed', reason?: OrderEmailFailureReason, httpStatus?: number): Promise<void>;
 }
 
+export type ManualOrderEmailClaimResult =
+  | 'claimed'
+  | 'order_not_found'
+  | 'order_not_paid'
+  | 'order_not_confirmed'
+  | 'notification_not_found'
+  | 'notification_not_failed'
+  | 'manual_retry_already_used';
+
+export interface ManualOrderEmailRetryStore extends OrderEmailStore {
+  claimManualRetry(orderId: string): Promise<ManualOrderEmailClaimResult>;
+}
+
 export type OrderEmailDeliveryResult =
   | { status: 'sent' | 'duplicate' }
   | { status: 'failed'; reason: OrderEmailFailureReason; httpStatus?: number };
+
+export type AdminOrderEmailRetryResponse = {
+  httpStatus: number;
+  body: Record<string, string | number>;
+};
 
 export type OrderEmailLogFields = {
   orderId: string;
@@ -134,7 +152,7 @@ export function createEmailJsOrderSender(
   };
 }
 
-export async function deliverOrderConfirmationEmail(
+export async function deliverClaimedOrderConfirmationEmail(
   orderId: string,
   store: OrderEmailStore,
   send: (params: OrderEmailTemplateParams) => Promise<void>,
@@ -143,15 +161,6 @@ export async function deliverOrderConfirmationEmail(
   const logFailure = (reason: OrderEmailFailureReason, httpStatus?: number) => {
     try { logger.warn('email_notification_failed', { orderId, outcome: 'failed', reason, ...(httpStatus ? { httpStatus } : {}) }); } catch { /* Logging must not affect payment handling. */ }
   };
-
-  let claimed: boolean;
-  try {
-    claimed = await store.claim(orderId);
-  } catch {
-    logFailure('notification_store_unavailable');
-    return { status: 'failed', reason: 'notification_store_unavailable' };
-  }
-  if (!claimed) return { status: 'duplicate' };
 
   try { logger.info('email_notification_started', { orderId, outcome: 'started' }); } catch { /* Logging must not affect email delivery. */ }
 
@@ -180,4 +189,67 @@ export async function deliverOrderConfirmationEmail(
     logFailure('notification_status_update_failed');
     return { status: 'failed', reason: 'notification_status_update_failed' };
   }
+}
+
+export async function deliverOrderConfirmationEmail(
+  orderId: string,
+  store: OrderEmailStore,
+  send: (params: OrderEmailTemplateParams) => Promise<void>,
+  logger: OrderEmailLogger = console,
+): Promise<OrderEmailDeliveryResult> {
+  let claimed: boolean;
+  try {
+    claimed = await store.claim(orderId);
+  } catch {
+    try { logger.warn('email_notification_failed', { orderId, outcome: 'failed', reason: 'notification_store_unavailable' }); } catch { /* Logging must not affect payment handling. */ }
+    return { status: 'failed', reason: 'notification_store_unavailable' };
+  }
+  if (!claimed) return { status: 'duplicate' };
+  return deliverClaimedOrderConfirmationEmail(orderId, store, send, logger);
+}
+
+export async function handleAdminOrderEmailRetry(
+  authorization: string | undefined,
+  body: unknown,
+  verifyIdToken: (token: string) => Promise<{ admin?: unknown }>,
+  store: ManualOrderEmailRetryStore,
+  send: (params: OrderEmailTemplateParams) => Promise<void>,
+  logger: OrderEmailLogger = console,
+): Promise<AdminOrderEmailRetryResponse> {
+  const token = authorization?.startsWith('Bearer ') ? authorization.slice(7).trim() : '';
+  if (!token) return { httpStatus: 401, body: { error: 'Authentication required.' } };
+
+  let claims: { admin?: unknown };
+  try { claims = await verifyIdToken(token); }
+  catch { return { httpStatus: 401, body: { error: 'Authentication failed.' } }; }
+  if (claims.admin !== true) return { httpStatus: 403, body: { error: 'Administrator access required.' } };
+
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return { httpStatus: 400, body: { error: 'Provide only an order ID.' } };
+  }
+  const record = body as Record<string, unknown>;
+  if (Object.keys(record).length !== 1 || typeof record.orderId !== 'string'
+    || !/^[A-Za-z0-9_-]{10,64}$/.test(record.orderId)) {
+    return { httpStatus: 400, body: { error: 'Provide only a valid order ID.' } };
+  }
+
+  let claim: ManualOrderEmailClaimResult;
+  try { claim = await store.claimManualRetry(record.orderId); }
+  catch {
+    return { httpStatus: 503, body: { error: 'The notification could not be claimed safely.' } };
+  }
+  if (claim !== 'claimed') {
+    const httpStatus = claim === 'order_not_found' || claim === 'notification_not_found' ? 404 : 409;
+    return { httpStatus, body: { error: 'This order notification is not eligible for manual retry.', reason: claim } };
+  }
+
+  const result = await deliverClaimedOrderConfirmationEmail(record.orderId, store, send, logger);
+  if (result.status === 'sent') return { httpStatus: 200, body: { status: 'sent' } };
+  if (result.status === 'failed') {
+    return {
+      httpStatus: 502,
+      body: { status: 'failed', reason: result.reason, ...(result.httpStatus ? { httpStatus: result.httpStatus } : {}) },
+    };
+  }
+  return { httpStatus: 409, body: { error: 'This order notification cannot be sent again.', reason: 'already_claimed' } };
 }
