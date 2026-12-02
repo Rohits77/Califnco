@@ -58,6 +58,9 @@ For Vercel, import the repository and set **Root Directory** to `admin-panel`. U
 
 ## Operational notes
 
+
+Vercel deployment configuration updated.
+
 - Statistics use the live Firestore documents and roles/statuses defined above.
 - Order status actions only change `status` and `updatedAt`. Client-side admin actions cannot change `paymentStatus` or delete order records.
 - Dealer price is written to `dealerPrices`; it is not added to the public catalogue.
