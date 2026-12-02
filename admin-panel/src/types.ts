@@ -40,6 +40,13 @@ export type Order = {
   paidAt?: Timestamp;
   updatedAt?: Timestamp;
 };
+export type OrderConfirmationEmail = {
+  id: string;
+  status: 'pending' | 'sending' | 'sent' | 'failed' | string;
+  manualRetryUsed?: boolean;
+  failureReason?: string;
+  failureHttpStatus?: number;
+};
 
 export type UserProfile = { id: string; displayName: string; email: string; role: 'customer' | 'dealer' | 'admin' | string; dealerStatus?: 'pending' | 'approved' | 'rejected'; createdAt?: Timestamp };
 export type DealerApplication = { id: string; uid: string; email: string; displayName: string; status: 'pending' | 'approved' | 'rejected'; createdAt?: Timestamp; reviewedAt?: Timestamp; reviewedBy?: string };
