@@ -2,6 +2,7 @@ import { createHmac } from 'node:crypto';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { deliverOrderConfirmationEmail, type OrderEmailStore, type OrderEmailTemplateParams } from './order-email.js';
 import { processPaymentWebhookDelivery, type PaymentWebhookTransaction, type WebhookOrder } from './payment-webhook.js';
 
 const secret = 'test-webhook-secret';
@@ -40,14 +41,17 @@ function makeTransaction() {
     userId: 'customer-uid', total: orderTotal, paymentStatus: 'pending', status: 'pending', razorpayPaymentLinkId: linkId,
   };
   const eventIds = new Set<string>();
+  const notificationIds = new Set<string>();
   let updates = 0;
+  let notificationCreates = 0;
   const transaction: PaymentWebhookTransaction = {
     async hasEvent(eventId) { return eventIds.has(eventId); },
     async getOrder(id) { return id === orderId ? order : null; },
     updateOrder(id, update) { assert.equal(id, orderId); updates += 1; Object.assign(order, update); },
+    createOrderConfirmationNotification(id) { notificationIds.add(id); notificationCreates += 1; },
     createEvent(eventId) { eventIds.add(eventId); },
   };
-  return { order, eventIds, transaction, updates: () => updates };
+  return { order, eventIds, notificationIds, transaction, updates: () => updates, notificationCreates: () => notificationCreates };
 }
 
 test('signed paid event resolves reference_id and confirms the matching Firestore order', async () => {
@@ -59,6 +63,7 @@ test('signed paid event resolves reference_id and confirms the matching Firestor
   assert.equal(store.order.paymentStatus, 'paid');
   assert.equal(store.order.status, 'confirmed');
   assert.equal(store.order.razorpayPaymentId, 'pay_test_12345');
+  assert.deepEqual([...store.notificationIds], [orderId]);
 });
 
 test('invalid signature is rejected without touching order state', async () => {
@@ -77,10 +82,27 @@ test('duplicate delivery is idempotent', async () => {
   const signature = sign(body);
   const first = await processPaymentWebhookDelivery(body, signature, secret, 'evt_paid_duplicate', store.transaction);
   const second = await processPaymentWebhookDelivery(body, signature, secret, 'evt_paid_duplicate', store.transaction);
+  const sentOrders: string[] = [];
+  const emailStatuses = new Map<string, string>([[orderId, 'pending']]);
+  const emailStore: OrderEmailStore = {
+    async claim(id) {
+      if (emailStatuses.get(id) !== 'pending') return false;
+      emailStatuses.set(id, 'sending');
+      return true;
+    },
+    async loadTemplateParams(id): Promise<OrderEmailTemplateParams | null> {
+      return id === orderId ? { to_email: 'customer@example.test', customer_name: 'Customer', order_id: id, orders: [], cost: { shipping: 0, tax: 0, total: orderTotal } } : null;
+    },
+    async mark(id, status) { emailStatuses.set(id, status); },
+  };
+  await deliverOrderConfirmationEmail(orderId, emailStore, async () => { sentOrders.push(orderId); });
+  await deliverOrderConfirmationEmail(orderId, emailStore, async () => { sentOrders.push(orderId); });
   assert.equal(first.result, 'applied');
   assert.equal(second.result, 'duplicate');
   assert.equal(store.eventIds.size, 1);
   assert.equal(store.updates(), 1);
+  assert.equal(store.notificationCreates(), 1);
+  assert.deepEqual(sentOrders, [orderId]);
 });
 
 test('partial payment remains pending and is not treated as order completion', async () => {

@@ -36,6 +36,7 @@ export interface PaymentWebhookTransaction {
   hasEvent(eventId: string): Promise<boolean>;
   getOrder(orderId: string): Promise<WebhookOrder | null>;
   updateOrder(orderId: string, update: OrderPaymentUpdate): void;
+  createOrderConfirmationNotification(orderId: string, userId: string): void;
   createEvent(eventId: string, details: { event: string; orderId: string }): void;
 }
 
@@ -109,6 +110,9 @@ export async function applyPaymentLinkWebhookOnce(
   }
 
   if (Object.keys(update).length > 0) transaction.updateOrder(event.orderId, update);
+  if (update.paymentStatus === 'paid' && typeof order.userId === 'string') {
+    transaction.createOrderConfirmationNotification(event.orderId, order.userId);
+  }
   transaction.createEvent(eventId, { event: event.event, orderId: event.orderId });
   return 'applied';
 }

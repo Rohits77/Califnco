@@ -3,6 +3,7 @@ import { cert, getApp, getApps, initializeApp, type ServiceAccount } from 'fireb
 import { getAuth } from 'firebase-admin/auth';
 import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import Razorpay from 'razorpay';
+import { createEmailJsOrderSender, deliverOrderConfirmationEmail, type OrderEmailFailureReason, type OrderEmailStore, type OrderEmailTemplateParams } from './order-email.js';
 import { processPaymentWebhookDelivery } from './payment-webhook.js';
 
 type CheckoutItem = { productId: string; quantity: number };
@@ -42,6 +43,12 @@ const firebaseApp = getApps().length ? getApp() : initializeApp({ credential: ce
 const auth = getAuth(firebaseApp);
 const db = getFirestore(firebaseApp);
 const razorpay = new Razorpay({ key_id: razorpayKeyId, key_secret: razorpayKeySecret });
+const emailJsOrderSender = createEmailJsOrderSender({
+  serviceId: process.env.EMAILJS_SERVICE_ID,
+  templateId: process.env.EMAILJS_ORDER_TEMPLATE_ID,
+  publicKey: process.env.EMAILJS_PUBLIC_KEY,
+  privateKey: process.env.EMAILJS_PRIVATE_KEY,
+});
 
 function isRecord(value: unknown): value is JsonRecord {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -75,6 +82,81 @@ function safeRazorpayErrorDetails(error: unknown): JsonRecord {
 function sendJson(response: ServerResponse, status: number, data: JsonRecord) {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
   response.end(JSON.stringify(data));
+}
+
+async function loadOrderEmailTemplateParams(orderId: string): Promise<OrderEmailTemplateParams | null> {
+  const orderSnapshot = await db.collection('orders').doc(orderId).get();
+  if (!orderSnapshot.exists) return null;
+  const order = orderSnapshot.data()!;
+  if (order.paymentStatus !== 'paid' || order.status !== 'confirmed' || typeof order.userId !== 'string'
+    || typeof order.total !== 'number' || !Number.isSafeInteger(order.total)) return null;
+
+  const userSnapshot = await db.collection('users').doc(order.userId).get();
+  const profile = userSnapshot.data();
+  if (!userSnapshot.exists || !profile || typeof profile.email !== 'string' || !profile.email.trim()) return null;
+
+  const lines = Array.isArray(order.items) ? order.items.filter((line): line is JsonRecord => isRecord(line)) : [];
+  if (!lines.length || lines.some((line) => typeof line.productId !== 'string' || !line.productId
+    || typeof line.name !== 'string' || typeof line.quantity !== 'number' || !Number.isSafeInteger(line.quantity) || line.quantity < 1
+    || typeof line.unitPrice !== 'number' || !Number.isSafeInteger(line.unitPrice) || line.unitPrice < 0)) return null;
+  const products = await db.getAll(...lines.map((line) => db.collection('products').doc(line.productId as string)));
+  const productById = new Map(products.map((snapshot) => [snapshot.id, snapshot.data()]));
+  const deliveryAddress = isRecord(order.deliveryAddress) ? order.deliveryAddress : {};
+  const customerName = typeof profile.displayName === 'string' && profile.displayName.trim()
+    ? profile.displayName.trim()
+    : typeof deliveryAddress.name === 'string' && deliveryAddress.name.trim() ? deliveryAddress.name.trim() : 'Customer';
+  const amountOrZero = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+
+  return {
+    to_email: profile.email.trim(),
+    customer_name: customerName,
+    order_id: orderSnapshot.id,
+    orders: lines.map((line) => {
+      const product = productById.get(line.productId as string);
+      return {
+        image_url: typeof product?.imageUrl === 'string' ? product.imageUrl : '',
+        name: line.name as string,
+        units: line.quantity as number,
+        price: line.unitPrice as number,
+      };
+    }),
+    cost: {
+      shipping: amountOrZero(order.shipping),
+      tax: amountOrZero(order.tax),
+      total: order.total,
+    },
+  };
+}
+
+const orderEmailStore: OrderEmailStore = {
+  async claim(orderId) {
+    const notificationRef = db.collection('orderConfirmationEmails').doc(orderId);
+    return db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(notificationRef);
+      if (!snapshot.exists || snapshot.data()?.status !== 'pending') return false;
+      transaction.update(notificationRef, {
+        status: 'sending', attemptedAt: FieldValue.serverTimestamp(), failureReason: FieldValue.delete(),
+      });
+      return true;
+    });
+  },
+  loadTemplateParams: loadOrderEmailTemplateParams,
+  async mark(orderId, status, reason?: OrderEmailFailureReason) {
+    const notificationRef = db.collection('orderConfirmationEmails').doc(orderId);
+    await notificationRef.set({
+      status,
+      failureReason: reason ?? FieldValue.delete(),
+      updatedAt: FieldValue.serverTimestamp(),
+      ...(status === 'sent' ? { sentAt: FieldValue.serverTimestamp() } : {}),
+    }, { merge: true });
+  },
+};
+
+async function sendOrderConfirmationEmail(orderId: string) {
+  const result = await deliverOrderConfirmationEmail(orderId, orderEmailStore, emailJsOrderSender);
+  if (result.status === 'failed') {
+    console.warn('Order confirmation email was not sent', { reason: result.reason });
+  }
 }
 
 async function readBody(request: IncomingMessage): Promise<Buffer> {
@@ -258,6 +340,9 @@ async function handleWebhook(request: IncomingMessage, response: ServerResponse)
           if (paymentId !== undefined) saved.razorpayPaymentId = paymentId;
           transaction.update(db.collection('orders').doc(id), saved);
         },
+        createOrderConfirmationNotification: (id, userId) => transaction.create(db.collection('orderConfirmationEmails').doc(id), {
+          orderId: id, userId, status: 'pending', createdAt: FieldValue.serverTimestamp(),
+        }),
         createEvent: (id, details) => transaction.create(db.collection('razorpayWebhookEvents').doc(id), {
           ...details, receivedAt: FieldValue.serverTimestamp(),
         }),
@@ -271,6 +356,10 @@ async function handleWebhook(request: IncomingMessage, response: ServerResponse)
 
   if (delivery.result !== 'applied' && delivery.result !== 'duplicate' && delivery.result !== 'ignored') {
     console.warn('Razorpay webhook was not applied', { reason: delivery.result, event: delivery.event?.event });
+  }
+  if (delivery.httpStatus === 200 && delivery.event?.event === 'payment_link.paid'
+    && (delivery.result === 'applied' || delivery.result === 'duplicate')) {
+    await sendOrderConfirmationEmail(delivery.event.orderId);
   }
   if (delivery.httpStatus === 200) {
     sendJson(response, 200, { received: true });
